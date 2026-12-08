@@ -1677,6 +1677,17 @@ pub(crate) fn line(frames: f64) {
         n(c[FAULTED]),
     );
     lie_line(frames);
+    let [before, dropped, bytes, micros] = W3_COPY_STATS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    if before != 0 {
+        tracing::info!(
+            frames,
+            candidate_copies = before,
+            superseded_copies = dropped,
+            avoided_bytes = bytes,
+            compaction_cpu_us = micros,
+            "custom W3: heap copy compaction interval"
+        );
+    }
 }
 
 /// How the copies of the sends since the last line lie in the card buffer
@@ -1767,10 +1778,69 @@ fn take_queued_pieces<T>(
     }
 }
 
+/// W3: the fed heap's copies in one drain have no consumers between
+/// them. All consumers of this submission wait for the copy queue fence.
+/// The title owns the ordering against older readers (see host's
+/// small_and_heap_send). Thus an earlier write fully covered by a later
+/// write in this same drain need not reach the card. Never cross drains,
+/// never fill gaps, and leave standalone uploads on their retirement path.
+/// Bound the lookahead to keep CPU cost predictable. Stable compaction
+/// preserves original order of every surviving write; no extra allocation.
+const SUPERSEDED_LOOKAHEAD: usize = 8;
+
+fn prune_superseded<T>(
+    queued: &mut Vec<T>,
+    describe: impl Fn(&T) -> (u64, u64, bool),
+) -> (u64, u64) {
+    let mut keep = 0;
+    let (mut dropped, mut bytes) = (0u64, 0u64);
+    for i in 0..queued.len() {
+        let (at, len, arena) = describe(&queued[i]);
+        let covered = arena && len != 0 && at.checked_add(len).is_some_and(|end| {
+            let stop = queued.len().min(i.saturating_add(1 + SUPERSEDED_LOOKAHEAD));
+            queued[i + 1..stop].iter().any(|next| {
+                let (a, n, _) = describe(next);
+                a <= at && n != 0 && a.checked_add(n).is_some_and(|e| e >= end)
+            })
+        });
+        if covered {
+            dropped += 1;
+            bytes = bytes.saturating_add(len);
+        } else {
+            if keep != i { queued.swap(keep, i); }
+            keep += 1;
+        }
+    }
+    queued.truncate(keep);
+    (dropped, bytes)
+}
+
+static W3_COPY_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+fn compact_send(queued: &mut Vec<Queued>) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| {
+        let enabled = !std::env::var("LARP_CUSTOM_HEAP_COMPACT").is_ok_and(|s| s == "0");
+        tracing::info!(enabled, "custom W3: superseded heap-copy elimination");
+        enabled
+    }) || queued.len() < 2 {
+        return;
+    }
+    let start = std::time::Instant::now();
+    let before = queued.len() as u64;
+    // All original staging cuts have already been taken under the feed
+    // lock. Dropping arena references now does not permit premature reuse:
+    // their staging usage retains the submission number even for skipped cuts.
+    let (dropped, bytes) = prune_superseded(queued, |q| (q.at, q.len, q.arena.is_some()));
+    for (stat, n) in W3_COPY_STATS.iter().zip([before, dropped, bytes, start.elapsed().as_micros() as u64]) {
+        stat.fetch_add(n, Ordering::Relaxed);
+    }
+}
+
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
 /// can batch them with disjoint `small_send` copies in one `copy_send` call.
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
-    let (queued, buffer) = {
+    let (mut queued, buffer) = {
         let mut feed = feed();
         QUEUED.store(false, Ordering::Release);
         if feed.queued.is_empty() {
@@ -1784,6 +1854,7 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
     if crate::cardzones::times() {
         lie(&queued);
     }
+    compact_send(&mut queued);
     Some((queued, buffer))
 }
 
@@ -1792,7 +1863,7 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let (queued, buffer) = {
+    let (mut queued, buffer) = {
         let mut feed = feed();
         QUEUED.store(false, Ordering::Release);
         if feed.queued.is_empty() {
@@ -1806,6 +1877,7 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
     if crate::cardzones::times() {
         lie(&queued);
     }
+    compact_send(&mut queued);
     // Borrow both destination (`&buffer`) and source (`&q.buffer`) via `CopyRef`
     // so `copy_send_refs` performs zero per-copy COM AddRef/Release traffic.
     let copies: Vec<CopyRef<'_>> = queued
@@ -2162,5 +2234,67 @@ mod tests {
             "heapfeed outside() ({ANNOUNCE} announcements, 4 cards_own ranges): old={old_outside_ms:.2} ms -> new={new_outside_ms:.2} ms ({:.2}x)",
             old_outside_ms / new_outside_ms
         );
+    }
+}
+
+#[cfg(test)]
+mod w3_compaction_tests {
+    use super::*;
+
+    // (destination, length, staging arena?, byte value).
+    type Op = (u64, u64, bool, u8);
+    fn compact(ops: &mut Vec<Op>) -> (u64, u64) {
+        prune_superseded(ops, |o| (o.0, o.1, o.2))
+    }
+
+    fn replay(ops: &[Op]) -> [u8; 128] {
+        let mut image = [0xa5; 128];
+        for &(at, len, _, value) in ops {
+            image[at as usize..(at + len) as usize].fill(value);
+        }
+        image
+    }
+
+    #[test]
+    fn discards_only_fully_covered_arena_writes_in_order() {
+        let mut ops = vec![(10, 4, true, 1), (12, 6, true, 2), (9, 6, true, 3),
+                           (40, 8, false, 4), (40, 8, true, 5), (60, 4, true, 6)];
+        let original = ops.clone();
+        assert_eq!(compact(&mut ops), (1, 4));
+        assert_eq!(ops, [original[1], original[2], original[3], original[4], original[5]]);
+        assert_eq!(replay(&ops), replay(&original));
+    }
+
+    #[test]
+    fn bounded_window_and_overflow_do_not_remove_unproven_writes() {
+        let mut ops = vec![(0, 8, true, 1)];
+        for i in 0..SUPERSEDED_LOOKAHEAD {
+            ops.push((32 + i as u64, 1, true, 2));
+        }
+        ops.push((0, 8, true, 3));
+        assert_eq!(compact(&mut ops), (0, 0));
+        let mut ops = vec![(u64::MAX - 2, 8, true, 1), (u64::MAX - 3, 9, true, 2)];
+        assert_eq!(compact(&mut ops), (0, 0));
+    }
+
+    #[test]
+    fn randomized_replay_preserves_every_destination_byte_and_standalone_order() {
+        let mut seed = 0x12345678abcdefu64;
+        for trial in 0..2048 {
+            let mut ops = Vec::new();
+            for i in 0..trial % 97 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let at = (seed >> 32) % 112;
+                let len = (seed >> 48) % 16 + 1;
+                ops.push((at, len, seed & 7 != 0, i as u8));
+            }
+            let original = ops.clone();
+            let (dropped, bytes) = compact(&mut ops);
+            assert_eq!(replay(&ops), replay(&original));
+            assert_eq!(dropped as usize, original.len() - ops.len());
+            assert_eq!(bytes, original.iter().map(|o| o.1).sum::<u64>() - ops.iter().map(|o| o.1).sum::<u64>());
+            assert!(ops.windows(2).all(|pair| pair[0].3 < pair[1].3));
+            assert_eq!(ops.iter().filter(|o| !o.2).collect::<Vec<_>>(), original.iter().filter(|o| !o.2).collect::<Vec<_>>());
+        }
     }
 }
