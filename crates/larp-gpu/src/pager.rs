@@ -861,6 +861,45 @@ unsafe fn chunk(map: *mut u8, i: usize) -> *mut u64 {
     unsafe { map.add(16 + 24 * i).cast::<u64>() }
 }
 
+/// Bounded admission plan for maps that need no new committed pages.
+/// All changes are staged locally. A failed plan never changes the live
+/// allocator, destination fields, or title counters. If an earlier planned
+/// chunk consumed the lowest candidate and it no longer fits, conservatively
+/// refuse instead of searching more pages on this already-hot path.
+const REUSE_PLAN_LIMIT: usize = 4;
+type ReusePlan = [Option<(u32, Small, u32)>; REUSE_PLAN_LIMIT];
+
+fn plan_existing_slots(
+    count: usize,
+    mut request: impl FnMut(usize) -> Option<(u32, bool)>,
+    mut lowest: impl FnMut(bool, u32) -> Option<(u32, Small)>,
+) -> Option<ReusePlan> {
+    if count == 0 || count > REUSE_PLAN_LIMIT { return None; }
+    let mut plan: ReusePlan = [None; REUSE_PLAN_LIMIT];
+    for i in 0..count {
+        let (n, gpu) = request(i)?;
+        if !(1..=15).contains(&n) { return None; }
+        let (page, mut small) = lowest(gpu, n)?;
+        if let Some((_, previous, _)) = plan[..i].iter().rev().flatten().find(|(p, _, _)| *p == page) {
+            small = *previous;
+        }
+        if small.gpu != gpu { return None; }
+        let slot = first_fit(small.used, n)?;
+        small.used |= (((1u32 << n) - 1) as u16) << slot;
+        plan[i] = Some((page, small, slot));
+    }
+    Some(plan)
+}
+
+fn reuse_at_budget() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let enabled = !std::env::var("LARP_CUSTOM_BUDGET_REUSE").is_ok_and(|s| s == "0");
+        tracing::info!(enabled, "custom W2: zero-growth streaming admission");
+        enabled
+    })
+}
+
 /// In place of `xmem_pager_alloc_resource_map(cmds, map)`: every chunk of
 /// the map gets its memory (the destination of each written in the map,
 /// the map's base the first chunk's), or none does. True if they did.
@@ -892,7 +931,45 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     }
     let total = blocks.wrapping_add(u64::from(slots.wrapping_add(0xFFFF) & 0xFFFF_0000));
     let t = Locked::take();
-    if t.used().wrapping_add(total) > t.budget() {
+    let used = t.used();
+    let budget = t.budget();
+    if used.wrapping_add(total) > budget {
+        // The conservative estimate rounds small chunks up to pages even
+        // if already-counted pages can hold them. Only rescue a bounded
+        // all-small map, under both existing locks, when every slot fits
+        // without committing a single additional page.
+        if used <= budget && blocks == 0 && (1..=REUSE_PLAN_LIMIT).contains(&count) && reuse_at_budget() {
+            let mut g = state();
+            if let Some(st) = g.as_mut() {
+                let plan = plan_existing_slots(
+                    count,
+                    |i| {
+                        let s = size(i);
+                        (s < BIG).then(|| (slots_for(s), i >= virtuals))
+                    },
+                    |gpu, n| {
+                        let page = st.runs.lowest(gpu, n)?;
+                        Some((page, *st.small.get(&page)?))
+                    },
+                );
+                if let Some(plan) = plan {
+                    for (i, (page, small, slot)) in plan.into_iter().flatten().enumerate() {
+                        st.set_small(page, small);
+                        let at = st.address(page) + slot as usize * SLOT;
+                        // SAFETY: map belongs to this call, and the plan
+                        // proved the slots free under the allocator lock.
+                        unsafe { chunk(map, i).add(1).write_unaligned(at as u64) };
+                        add(if i >= virtuals { SLOTS_GPU } else { SLOTS_CPU }, 1);
+                    }
+                    t.peak();
+                    // SAFETY: the map has at least one chunk here.
+                    unsafe { map.add(8).cast::<u64>().write_unaligned(map.add(24).cast::<u64>().read_unaligned()) };
+                    add(REUSED_MAPS, 1);
+                    add(REUSED_ESTIMATE_BYTES, total);
+                    return true;
+                }
+            }
+        }
         t.starve();
         refuse(REFUSED_BUDGET, total);
         return false;
@@ -1100,7 +1177,9 @@ const IN_FLIGHT_NS: usize = 26;
 /// (a refused map's estimate; a refused chunk's blocks or slots).
 const REFUSED_BUDGET_BYTES: usize = 27;
 const REFUSED_ROOM_BYTES: usize = 28;
-const COUNTS: usize = 29;
+const REUSED_MAPS: usize = 29;
+const REUSED_ESTIMATE_BYTES: usize = 30;
+const COUNTS: usize = 31;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static BREACHES: AtomicU64 = AtomicU64::new(0);
@@ -1256,6 +1335,8 @@ pub(crate) fn line(frames: f64) {
         tracing::info!(
             frames,
             budget_refusals = refused.budget,
+            zero_growth_admissions = n[REUSED_MAPS],
+            avoided_estimate_bytes = n[REUSED_ESTIMATE_BYTES],
             room_refusals = refused.room,
             budget_refused_bytes = refused.budget_bytes,
             room_refused_bytes = refused.room_bytes,
@@ -1544,5 +1625,39 @@ mod rewrite_index_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod w2_admission_tests {
+    use super::*;
+
+    #[test]
+    fn plans_multiple_chunks_without_overlap_or_new_pages() {
+        let initial = Small { gpu: false, used: 0b11 };
+        let plan = plan_existing_slots(3, |i| Some(([2, 3, 1][i], false)), |_, _| Some((7, initial))).unwrap();
+        let entries: Vec<_> = plan.into_iter().flatten().collect();
+        assert_eq!(entries.iter().map(|e| e.2).collect::<Vec<_>>(), [2, 4, 7]);
+        assert_eq!(entries[2].1.used, 0xff);
+        assert_eq!(initial.used, 3);
+    }
+
+    #[test]
+    fn plan_fails_if_staged_slots_exhaust_page_or_class_mismatches() {
+        let initial = Small { gpu: false, used: 0xff00 };
+        assert!(plan_existing_slots(2, |_| Some((5, false)), |_, _| Some((2, initial))).is_none());
+        assert!(plan_existing_slots(1, |_| Some((1, true)), |_, _| Some((2, initial))).is_none());
+        assert!(plan_existing_slots(1, |_| Some((16, false)), |_, _| Some((2, initial))).is_none());
+        assert!(plan_existing_slots(5, |_| panic!("over limit"), |_, _| panic!("over limit")).is_none());
+        assert!(plan_existing_slots(0, |_| panic!("empty"), |_, _| panic!("empty")).is_none());
+        assert_eq!(initial.used, 0xff00);
+    }
+
+    #[test]
+    fn independent_cpu_gpu_pages_and_missing_candidate() {
+        let plan = plan_existing_slots(2, |i| Some((4, i == 1)), |gpu, _| Some((if gpu { 2 } else { 1 }, Small { gpu, used: 1 }))).unwrap();
+        assert_eq!(plan[0].unwrap().0, 1);
+        assert_eq!(plan[1].unwrap().0, 2);
+        assert!(plan_existing_slots(2, |i| Some((4, i == 1)), |gpu, _| (!gpu).then_some((1, Small { gpu, used: 1 }))).is_none());
     }
 }
