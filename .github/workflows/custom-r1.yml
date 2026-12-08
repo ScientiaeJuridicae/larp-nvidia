@@ -1,0 +1,108 @@
+name: Custom R1 Windows NVIDIA
+on:
+  push:
+    branches: [custom-r1]
+    paths:
+      - '.github/workflows/custom-r1.yml'
+      - 'crates/**'
+      - 'apps/**'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+      - 'rust-toolchain.toml'
+      - 'shaders/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: custom-r1-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+      CARGO_BUILD_JOBS: 2
+      LARP_DXC_JOBS: 2
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify source base and scope
+        shell: pwsh
+        run: |
+          $base = '6e1c82a249eb1ccbfc7827e426aa54cdb86d12d6'
+          git merge-base --is-ancestor $base HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Wrong upstream base' }
+          git diff --check $base HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Whitespace check failed' }
+          $allowed = @('crates/larp-gpu/src/pager.rs', 'crates/larp-gpu/src/allocators.rs', '.github/workflows/custom-r1.yml')
+          $changed = @(git diff --name-only $base HEAD)
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot check changes' }
+          foreach ($file in $changed) {
+            if ($file -notin $allowed) { throw "Unexpected source change: $file" }
+          }
+          git diff --stat $base HEAD
+      - name: Install pinned Rust and find Windows SDK
+        shell: pwsh
+        run: |
+          rustup show
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned Rust installation failed' }
+          rustc --version
+          if ($LASTEXITCODE -ne 0) { throw 'Rust not available' }
+          $sdk = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+          $dxc = Get-ChildItem $sdk -Filter dxc.exe -Recurse -File | Where-Object { $_.Directory.Name -eq 'x64' } | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $dxc) { throw 'Windows SDK dxc.exe not found' }
+          "DXC=$($dxc.FullName)" >> $env:GITHUB_ENV
+      - name: Test workspace
+        shell: pwsh
+        run: |
+          cargo test --locked --workspace
+          if ($LASTEXITCODE -ne 0) { throw 'Workspace tests failed' }
+      - name: Build release executable
+        shell: pwsh
+        run: |
+          cargo build --locked --release -p larp
+          if ($LASTEXITCODE -ne 0) { throw 'Release build failed' }
+          if (-not (Test-Path 'target/release/larp.exe')) { throw 'Executable missing' }
+      - name: Package custom executable and verified official base
+        shell: pwsh
+        run: |
+          $base = '6e1c82a249eb1ccbfc7827e426aa54cdb86d12d6'
+          $commit = (git rev-parse HEAD).Trim()
+          New-Item -ItemType Directory -Force -Path dist, stage | Out-Null
+          $url = 'https://github.com/larpcity/larp/releases/download/v1.2.6-rc.1/larp-v1.2.6-rc.1-windows-FULL.zip'
+          curl.exe --fail --location --retry 3 --output official.zip $url
+          if ($LASTEXITCODE -ne 0) { throw 'Official base download failed' }
+          if ((Get-FileHash official.zip -Algorithm SHA256).Hash -ne '571068E498059335A4178886591E5252D9274AE6E8486BB32D8A3E9281CB84CC') { throw 'Official archive hash mismatch' }
+          Expand-Archive official.zip -DestinationPath stage
+          if (-not (Test-Path 'stage/Larp/bin/larp.exe')) { throw 'Unexpected package layout' }
+          Copy-Item target/release/larp.exe stage/Larp/bin/larp.exe -Force
+          $hash = (Get-FileHash stage/Larp/bin/larp.exe -Algorithm SHA256).Hash
+          @(
+            'LarpCity Custom R1 - experimental, unofficial Windows NVIDIA build'
+            "Base: $base"
+            "Custom commit: $commit"
+            "Executable SHA256: $hash"
+            'Changes: pager estimate outside title lock; safe command allocator retirement (256 resets), FIFO reuse.'
+            'Original replacement shaders and graphics defaults retained. No hardware validation or measured FPS gain.'
+            'Set LARP_CUSTOM_ALLOCATOR_LIFE=0 to restore upstream allocator retention.'
+            'Use only in a separate copy. Back up saves/settings/cache; never overwrite the working install.'
+            "Corresponding source: https://github.com/${{ github.repository }}/tree/$commit"
+          ) | Set-Content stage/Larp/CUSTOM-R1.txt -Encoding utf8
+          Copy-Item stage/Larp/CUSTOM-R1.txt stage/Larp/BUILD.txt -Force
+          Copy-Item stage/Larp/CUSTOM-R1.txt dist/CUSTOM-R1.txt
+          Copy-Item target/release/larp.exe dist/larp.exe
+          git diff --binary $base HEAD -- crates/larp-gpu/src | Out-File dist/r1-source.patch -Encoding utf8
+          git archive --format=zip --output=dist/custom-r1-source.zip HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Source archive failed' }
+          Compress-Archive -Path stage/Larp -DestinationPath dist/LarpCity-Custom-R1-Windows-FULL.zip -CompressionLevel Optimal
+          Get-ChildItem dist -File | Get-FileHash -Algorithm SHA256 | ForEach-Object { "$($_.Hash)  $([IO.Path]::GetFileName($_.Path))" } | Set-Content dist/SHA256.txt -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LarpCity-Custom-R1-Windows-NVIDIA
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
