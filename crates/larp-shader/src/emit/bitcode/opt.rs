@@ -677,6 +677,55 @@ impl Module {
                     };
                     return Some(self.k(ty, bits, r));
                 }
+                // W4: exact unsigned strength reduction. No signed
+                // division, float algebra, lane operations or memory
+                // effects are changed. Shift amounts are strictly below
+                // the integer width, including the 64-bit high bit.
+                if let Some(k) = kb.filter(|k| *k > 1 && k.is_power_of_two())
+                    && let Some((new_op, imm)) = match op {
+                        Bin::UDiv => Some((Bin::LShr, u64::from(k.trailing_zeros()))),
+                        Bin::URem => Some((Bin::And, k - 1)),
+                        Bin::Mul => Some((Bin::Shl, u64::from(k.trailing_zeros()))),
+                        _ => None,
+                    }
+                {
+                    let imm = self.k(ty, bits, imm);
+                    self.insts[i as usize].op = Op::Bin(new_op, a, imm);
+                    *changed = true;
+                    return None;
+                }
+                if op == Bin::Mul && let Some(k) = ka.filter(|k| *k > 1 && k.is_power_of_two()) {
+                    let imm = self.k(ty, bits, u64::from(k.trailing_zeros()));
+                    self.insts[i as usize].op = Op::Bin(Bin::Shl, b, imm);
+                    *changed = true;
+                    return None;
+                }
+                // Collapse successive constant masks of the same kind
+                // without moving work across a branch or changing its
+                // operand. A dominating inner instruction is already
+                // available wherever its result is used.
+                if matches!(op, Bin::And | Bin::Or | Bin::Xor) {
+                    let pair = if let Some(k) = kb { Some((a, k)) } else { ka.map(|k| (b, k)) };
+                    if let Some((V::Inst(inner), outer)) = pair
+                        && let Op::Bin(inner_op, x, y) = self.insts[inner as usize].op
+                        && inner_op == op
+                    {
+                        let inner_pair = if let Some((_, k)) = self.int_k(y) { Some((x, k)) }
+                            else { self.int_k(x).map(|(_, k)| (y, k)) };
+                        if let Some((value, k)) = inner_pair {
+                            let combined = match op {
+                                Bin::And => k & outer,
+                                Bin::Or => k | outer,
+                                Bin::Xor => k ^ outer,
+                                _ => unreachable!(),
+                            };
+                            let imm = self.k(ty, bits, combined);
+                            self.insts[i as usize].op = Op::Bin(op, value, imm);
+                            *changed = true;
+                            return None;
+                        }
+                    }
+                }
                 match (op, ka, kb) {
                     (
                         Bin::Add | Bin::Sub | Bin::Or | Bin::Xor | Bin::Shl | Bin::LShr | Bin::AShr,
@@ -1870,5 +1919,98 @@ mod tests {
             "200 large shaders (Shader::op+opt+write+md5): {:.2}ms ({big_bytes} bytes)",
             elapsed_big.as_secs_f64() * 1e3
         );
+    }
+}
+
+#[cfg(test)]
+mod w4_integer_tests {
+    use super::*;
+
+    fn rewrite(m: &mut Module, v: V) -> (Option<V>, bool) {
+        let V::Inst(i) = v else { panic!("expected instruction") };
+        let mut changed = false;
+        let result = m.simplify(i, &mut changed);
+        (result, changed)
+    }
+
+    fn binary(m: &Module, v: V) -> (Bin, V, u64) {
+        let V::Inst(i) = v else { panic!("expected instruction") };
+        let Op::Bin(op, a, b) = m.insts[i as usize].op else { panic!("expected bin") };
+        (op, a, m.int_k(b).unwrap().1)
+    }
+
+    #[test]
+    fn power_of_two_strength_reduction_is_width_correct() {
+        for bits in [8, 16, 32, 64] {
+            let mut m = Module::default();
+            let ty = m.int(bits);
+            let block = m.new_block();
+            let x = m.phi(block, ty);
+            for shift in 1..bits {
+                let k = 1u64 << shift;
+                let c = m.k(ty, bits, k);
+                for (before, after, imm) in [
+                    (Bin::UDiv, Bin::LShr, u64::from(shift)),
+                    (Bin::URem, Bin::And, k - 1),
+                    (Bin::Mul, Bin::Shl, u64::from(shift)),
+                ] {
+                    let v = m.bin(block, before, x, c);
+                    assert_eq!(rewrite(&mut m, v), (None, true));
+                    assert_eq!(binary(&m, v), (after, x, imm));
+                    for value in [0, 1, k - 1, k, mask(bits), 0xdeadbeef & mask(bits)] {
+                        let expected = match before {
+                            Bin::UDiv => value / k,
+                            Bin::URem => value % k,
+                            Bin::Mul => value.wrapping_mul(k) & mask(bits),
+                            _ => unreachable!(),
+                        };
+                        let got = match after {
+                            Bin::LShr => value >> imm,
+                            Bin::And => value & imm,
+                            Bin::Shl => (value << imm) & mask(bits),
+                            _ => unreachable!(),
+                        };
+                        assert_eq!(expected, got);
+                    }
+                }
+                let v = m.bin(block, Bin::Mul, c, x);
+                assert_eq!(rewrite(&mut m, v), (None, true));
+                assert_eq!(binary(&m, v), (Bin::Shl, x, u64::from(shift)));
+            }
+            for (op, k) in [(Bin::UDiv, 0), (Bin::UDiv, 3), (Bin::URem, 3), (Bin::SDiv, 2)] {
+                let c = m.k(ty, bits, k);
+                let v = m.bin(block, op, x, c);
+                assert_eq!(rewrite(&mut m, v), (None, false));
+            }
+        }
+    }
+
+    #[test]
+    fn combines_nested_masks_in_either_operand_order() {
+        let mut m = Module::default();
+        let ty = m.int(32);
+        let block = m.new_block();
+        let x = m.phi(block, ty);
+        let a = m.i32(0x1234);
+        let b = m.i32(0x4321);
+        for (op, expected) in [(Bin::And, 0x0220), (Bin::Or, 0x5335), (Bin::Xor, 0x5115)] {
+            for reverse in [false, true] {
+                let inner = if reverse { m.bin(block, op, a, x) } else { m.bin(block, op, x, a) };
+                let outer = if reverse { m.bin(block, op, b, inner) } else { m.bin(block, op, inner, b) };
+                assert_eq!(rewrite(&mut m, outer), (None, true));
+                assert_eq!(binary(&m, outer), (op, x, expected));
+            }
+        }
+    }
+
+    #[test]
+    fn float_multiply_is_not_strength_reduced() {
+        let mut m = Module::default();
+        let ty = m.float();
+        let block = m.new_block();
+        let x = m.phi(block, ty);
+        let c = m.f32(2.0f32.to_bits());
+        let v = m.bin(block, Bin::Mul, x, c);
+        assert_eq!(rewrite(&mut m, v), (None, false));
     }
 }
