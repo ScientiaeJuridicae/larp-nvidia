@@ -700,11 +700,12 @@ impl Module {
                     *changed = true;
                     return None;
                 }
-                // Collapse successive constant masks of the same kind
-                // without moving work across a branch or changing its
-                // operand. A dominating inner instruction is already
-                // available wherever its result is used.
-                if matches!(op, Bin::And | Bin::Or | Bin::Xor) {
+                // Collapse successive OR/XOR constant masks without moving
+                // work across a branch. Leave AND chains alone: the existing
+                // pixel wave32 lane-mask regression test requires the explicit
+                // mask emitted by lowering. Until we have a semantic GPU
+                // test of the folded mask, preserve the existing structure.
+                if matches!(op, Bin::Or | Bin::Xor) {
                     let pair = if let Some(k) = kb { Some((a, k)) } else { ka.map(|k| (b, k)) };
                     if let Some((V::Inst(inner), outer)) = pair
                         && let Op::Bin(inner_op, x, y) = self.insts[inner as usize].op
@@ -714,7 +715,6 @@ impl Module {
                             else { self.int_k(x).map(|(_, k)| (y, k)) };
                         if let Some((value, k)) = inner_pair {
                             let combined = match op {
-                                Bin::And => k & outer,
                                 Bin::Or => k | outer,
                                 Bin::Xor => k ^ outer,
                                 _ => unreachable!(),
@@ -1993,7 +1993,7 @@ mod w4_integer_tests {
         let x = m.phi(block, ty);
         let a = m.i32(0x1234);
         let b = m.i32(0x4321);
-        for (op, expected) in [(Bin::And, 0x0220), (Bin::Or, 0x5335), (Bin::Xor, 0x5115)] {
+        for (op, expected) in [(Bin::Or, 0x5335), (Bin::Xor, 0x5115)] {
             for reverse in [false, true] {
                 let inner = if reverse { m.bin(block, op, a, x) } else { m.bin(block, op, x, a) };
                 let outer = if reverse { m.bin(block, op, b, inner) } else { m.bin(block, op, inner, b) };
@@ -2001,6 +2001,20 @@ mod w4_integer_tests {
                 assert_eq!(binary(&m, outer), (op, x, expected));
             }
         }
+    }
+
+    #[test]
+    fn nested_and_preserves_explicit_lane_mask() {
+        let mut m = Module::default();
+        let ty = m.int(32);
+        let block = m.new_block();
+        let x = m.phi(block, ty);
+        let wave_mask = m.i32(31);
+        let other_mask = m.i32(63);
+        let inner = m.bin(block, Bin::And, x, wave_mask);
+        let outer = m.bin(block, Bin::And, inner, other_mask);
+        assert_eq!(rewrite(&mut m, outer), (None, false));
+        assert_eq!(binary(&m, outer), (Bin::And, inner, 63));
     }
 
     #[test]
