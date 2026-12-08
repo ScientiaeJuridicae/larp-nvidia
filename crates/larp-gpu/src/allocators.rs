@@ -37,6 +37,7 @@ struct Pooled {
     allocator: ID3D12CommandAllocator,
     kind: usize,
     state: Mutex<State>,
+    resets: AtomicU64,
 }
 
 // SAFETY: D3D12 allocators may be used from any thread; every use of this
@@ -102,7 +103,26 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 }
 
 /// Allocators reset, with no list recorded from them, by kind.
-static FREE: Mutex<[Vec<Arc<Pooled>>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
+static FREE: Mutex<[std::collections::VecDeque<Arc<Pooled>>; 2]> =
+    Mutex::new([std::collections::VecDeque::new(), std::collections::VecDeque::new()]);
+
+/// Experimental R1: recycle long-lived command allocators at their existing
+/// safe retirement point. 0 restores upstream indefinite retention.
+fn allocator_life() -> u64 {
+    static LIFE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LIFE.get_or_init(|| {
+        let life = std::env::var("LARP_CUSTOM_ALLOCATOR_LIFE")
+            .ok().and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(256);
+        tracing::info!(resets = life, "custom R1: command allocator retirement interval (0 = upstream)");
+        life
+    })
+}
+
+fn should_retire(life: u64, completed_resets: u64) -> bool {
+    life != 0 && completed_resets >= life
+}
+
+static RETIRED: AtomicU64 = AtomicU64::new(0);
 
 /// Resets an allocator no lease and no thread holds and keeps it for reuse.
 /// (Nothing else can reach it: no thread takes it, no list is on it.)
@@ -113,8 +133,15 @@ fn free(pooled: Arc<Pooled>) {
         crate::host::fail(format_args!("a command allocator did not reset ({e})"));
     }
     COUNTS[RESET].fetch_add(1, Relaxed);
+    let life = allocator_life();
+    if life != 0 && should_retire(life, pooled.resets.fetch_add(1, Relaxed).saturating_add(1)) {
+        // The original free() contract guarantees that no GPU list can still
+        // execute from this allocator. Do not add it back to the pool.
+        RETIRED.fetch_add(1, Relaxed);
+        return;
+    }
     let kind = pooled.kind;
-    FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
+    FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push_back(pooled);
 }
 
 /// A thread's allocators for the frame, by kind.
@@ -131,7 +158,15 @@ fn drain_preserving_capacity<T>(items: &mut Vec<T>, mut consume: impl FnMut(T)) 
 
 #[cfg(test)]
 mod tests {
-    use super::drain_preserving_capacity;
+    use super::{drain_preserving_capacity, should_retire};
+
+    #[test]
+    fn custom_retirement_threshold_and_disabled_mode() {
+        assert!(!should_retire(0, u64::MAX));
+        assert!(!should_retire(256, 255));
+        assert!(should_retire(256, 256));
+        assert!(should_retire(256, 257));
+    }
 
     #[test]
     fn draining_allocators_keeps_the_per_kind_vector_allocation() {
@@ -233,7 +268,17 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
 /// A reset allocator of `kind`, kept or made, taken by a thread (`taken`)
 /// or by one list alone.
 fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
-    let kept = FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].pop();
+    let life = allocator_life();
+    let kept = {
+        let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+        let pool = &mut free[kind];
+        if life == 0 {
+            pool.pop_back()
+        } else {
+            // Oldest first, without shifting the rest of the queue.
+            pool.pop_front()
+        }
+    };
     let pooled = match kept {
         Some(p) => p,
         None => {
@@ -244,7 +289,7 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
             // SAFETY: plain object creation.
             let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
             COUNTS[ALIVE].fetch_add(1, Relaxed);
-            Arc::new(Pooled { allocator, kind, state: Mutex::default() })
+            Arc::new(Pooled { allocator, kind, state: Mutex::default(), resets: AtomicU64::new(0) })
         }
     };
     lock(&pooled).taken = taken;
@@ -308,7 +353,18 @@ pub(crate) fn skipped_untouched() {
 /// made).
 pub(crate) fn log(frames: f64) {
     let [used, reset, lists, skipped] = [USED, RESET, LISTS, SKIPPED].map(|i| COUNTS[i].swap(0, Relaxed));
-    let free = FREE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(Vec::len).sum::<usize>();
+    if allocator_life() != 0 {
+        static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+        if let Ok(mut last) = LAST.try_lock() {
+            let now = std::time::Instant::now();
+            if last.as_ref().is_none_or(|t| now.duration_since(*t).as_secs() >= 60) {
+                *last = Some(now);
+                tracing::info!(retired_total = RETIRED.load(Relaxed), alive = COUNTS[ALIVE].load(Relaxed),
+                    "custom R1: command allocator retirement counters");
+            }
+        }
+    }
+    let free = FREE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|pool| pool.len()).sum::<usize>();
     #[cfg(feature = "diagnostics")]
     let untouched = format!(
         "; host lists skipped as untouched (no work or barriers) {:.1}",
