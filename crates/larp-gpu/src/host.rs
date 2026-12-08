@@ -14602,6 +14602,7 @@ impl Meter {
 
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
+        crate::session_fps::frame();
         self.frame_at(hwnd, std::time::Instant::now());
     }
 
