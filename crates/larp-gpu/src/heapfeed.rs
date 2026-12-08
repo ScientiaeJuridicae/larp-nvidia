@@ -1818,7 +1818,9 @@ static W3_COPY_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 fn compact_send(queued: &mut Vec<Queued>) {
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| {
-        let enabled = !std::env::var("LARP_CUSTOM_HEAP_COMPACT").is_ok_and(|s| s == "0");
+        // W3 telemetry showed little benefit for this bounded search.
+        // Retain it for experiments, but do not pay its cost by default.
+        let enabled = std::env::var("LARP_CUSTOM_HEAP_COMPACT").is_ok_and(|s| s == "1");
         tracing::info!(enabled, "custom W3: superseded heap-copy elimination");
         enabled
     }) || queued.len() < 2 {
