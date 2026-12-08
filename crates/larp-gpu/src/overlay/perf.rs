@@ -157,6 +157,11 @@ pub(super) fn generation() -> (u32, &'static str, bool, bool) {
 /// frame generation's own with them).
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
 
+/// Frame generation multiplier and cumulative swap-chain calls for R2 recording.
+pub(crate) fn recording_state() -> (u32, u64) {
+    (generation().0, PRESENTS.load(Ordering::Relaxed))
+}
+
 /// A swap chain present was made.
 pub(crate) fn presented() {
     PRESENTS.fetch_add(1, Ordering::Relaxed);
