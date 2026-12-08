@@ -14734,6 +14734,23 @@ impl Meter {
             busy,
         );
         crate::overlay::perf::second(busy, copy_mb);
+        // Per-second values are taken from the same meter as the existing
+        // headline, not from a second GPU query or a forced queue drain.
+        static REWRITE_TRACE: OnceLock<bool> = OnceLock::new();
+        if *REWRITE_TRACE.get_or_init(|| !std::env::var("LARP_CUSTOM_STREAM_TRACE").is_ok_and(|s| s == "0")) {
+            tracing::info!(
+                seconds = elapsed.as_secs_f64(),
+                frames,
+                fps,
+                frame_ms = ms,
+                cpu_prepare_ms = cpu,
+                gpu_wait_ms = gpu,
+                gpu_busy_percent = ?busy,
+                draws,
+                copy_mb,
+                "custom rewrite: performance interval"
+            );
+        }
         crate::hostmem::second();
         crate::heapfeed::line(frames);
         copy_line(frames);
