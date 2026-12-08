@@ -1763,18 +1763,16 @@ pub(crate) fn queued() -> bool {
     QUEUED.load(Ordering::Acquire)
 }
 
-/// Invokes `on_taken(arena)` once per original staging cut represented by
-/// `queued` (accounting for coalesced [`Queued::pieces`]).
+/// Accounts for every original staging cut represented by each queued
+/// copy, in one operation per entry rather than one per cut.
 fn take_queued_pieces<T>(
     queued: &[T],
     mut arena_and_pieces: impl FnMut(&T) -> (Option<usize>, u32),
-    mut on_taken: impl FnMut(Option<usize>),
+    mut on_taken: impl FnMut(Option<usize>, u32),
 ) {
     for q in queued {
         let (arena, pieces) = arena_and_pieces(q);
-        for _ in 0..pieces {
-            on_taken(arena);
-        }
+        on_taken(arena, pieces);
     }
 }
 
@@ -1847,7 +1845,7 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
             return None;
         }
         let queued = std::mem::take(&mut feed.queued);
-        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
+        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena, pieces| feed.staging.taken_many(arena, number, pieces));
         let heap = feed.heap.as_ref()?;
         (queued, heap.shadow.buffer.clone())
     };
@@ -1870,7 +1868,7 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
             return;
         }
         let queued = std::mem::take(&mut feed.queued);
-        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
+        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena, pieces| feed.staging.taken_many(arena, number, pieces));
         let Some(heap) = &feed.heap else { return };
         (queued, heap.shadow.buffer.clone())
     };
@@ -2086,13 +2084,13 @@ mod tests {
         take_queued_pieces(
             &queued,
             |e| (e.arena, e.pieces),
-            |arena| match arena {
+            |arena, cuts| match arena {
                 Some(i) => {
-                    assert!(waiting[i] > 0, "Staging::taken underflow on arena {i}");
-                    waiting[i] -= 1;
-                    taken_per_arena[i] += 1;
+                    assert!(waiting[i] >= cuts, "Staging::taken_many underflow on arena {i}");
+                    waiting[i] -= cuts;
+                    taken_per_arena[i] += cuts;
                 }
-                None => taken_none += 1,
+                None => taken_none += cuts,
             },
         );
         assert_eq!(waiting, [0, 0]);
