@@ -14735,9 +14735,11 @@ impl Meter {
         );
         crate::overlay::perf::second(busy, copy_mb);
         // Per-second values are taken from the same meter as the existing
-        // headline, not from a second GPU query or a forced queue drain.
+        // headline. Memory snapshots use the existing cached card budget
+        // query and resident-process query; no forced GPU queue drain.
         static REWRITE_TRACE: OnceLock<bool> = OnceLock::new();
         if *REWRITE_TRACE.get_or_init(|| !std::env::var("LARP_CUSTOM_STREAM_TRACE").is_ok_and(|s| s == "0")) {
+            let card = crate::cardmem::figures();
             tracing::info!(
                 seconds = elapsed.as_secs_f64(),
                 frames,
@@ -14748,6 +14750,9 @@ impl Meter {
                 gpu_busy_percent = ?busy,
                 draws,
                 copy_mb,
+                vram_used_bytes = ?card.map(|f| f.used),
+                vram_budget_bytes = ?card.map(|f| f.budget),
+                private_resident_bytes = private_resident(),
                 "custom rewrite: performance interval"
             );
         }
