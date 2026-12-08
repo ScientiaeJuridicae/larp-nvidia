@@ -210,6 +210,119 @@ pub(crate) fn note_drawn(key: &str) {
     }
 }
 
+// W5: bounded, installation-local history of actual in-play stalls.
+// This is a priority hint only, not a cache identity or shader substitution.
+const SLOW_FILE: &str = "w5-slow-pipelines.txt";
+const SLOW_MAX: usize = 128;
+// Exact PSO reported by the supplied W4 gameplay log (5,647 ms wait).
+const OBSERVED_W4_STALL: &str = "ad01aa148aec2ed9345c0350f99b4e3c";
+
+fn valid_slow_key(key: &str) -> bool {
+    key.len() == 32 && key.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn parse_slow_history(bytes: &[u8]) -> HashSet<String> {
+    let mut keys = HashSet::from([OBSERVED_W4_STALL.to_owned()]);
+    for line in bytes.split(|&b| b == b'\n') {
+        if keys.len() >= SLOW_MAX { break; }
+        if let Ok(line) = std::str::from_utf8(line) {
+            let key = line.trim();
+            if valid_slow_key(key) { keys.insert(key.to_owned()); }
+        }
+    }
+    keys
+}
+
+pub(crate) fn slow_history() -> &'static HashSet<String> {
+    static HISTORY: std::sync::OnceLock<HashSet<String>> = std::sync::OnceLock::new();
+    HISTORY.get_or_init(|| {
+        let mut bytes = Vec::new();
+        if let Some(dir) = super::blobs::dir()
+            && let Ok(file) = File::open(dir.join(SLOW_FILE))
+        {
+            let _ = file.take(16 * 1024).read_to_end(&mut bytes);
+        }
+        let keys = parse_slow_history(&bytes);
+        tracing::info!(count = keys.len(), "custom W5: slow pipeline priority history");
+        keys
+    })
+}
+
+#[derive(Default)]
+struct SlowNoted {
+    keys: Vec<String>,
+    written: usize,
+}
+
+static SLOW_NOTED: Mutex<Option<SlowNoted>> = Mutex::new(None);
+
+pub(crate) fn note_slow(key: &str) {
+    if super::blobs::dir().is_none() || !valid_slow_key(key) || slow_history().contains(key) {
+        return;
+    }
+    let mut noted = SLOW_NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    let noted = noted.get_or_insert_with(SlowNoted::default);
+    if slow_history().len() + noted.keys.len() < SLOW_MAX
+        && !noted.keys.iter().any(|k| k == key)
+    {
+        noted.keys.push(key.to_owned());
+    }
+}
+
+pub(crate) fn slow_waiting() -> bool {
+    SLOW_NOTED.lock().unwrap_or_else(|e| e.into_inner())
+        .as_ref().is_some_and(|n| n.written < n.keys.len())
+}
+
+// Called on the existing catalog writer, never on the render path.
+// A leading newline also isolates any torn last record from a prior run.
+pub(crate) fn save_slow() -> io::Result<usize> {
+    let Some(dir) = super::blobs::dir() else { return Ok(0) };
+    let mut noted = SLOW_NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(n) = noted.as_mut() else { return Ok(0) };
+    let count = n.keys.len() - n.written;
+    if count == 0 { return Ok(0); }
+    let mut file = OpenOptions::new().create(true).append(true).open(dir.join(SLOW_FILE))?;
+    let mut batch = String::new();
+    for key in &n.keys[n.written..] {
+        batch.push('\n');
+        batch.push_str(key);
+        batch.push('\n');
+    }
+    file.write_all(batch.as_bytes())?;
+    file.flush()?;
+    n.written = n.keys.len();
+    Ok(count)
+}
+
+#[cfg(test)]
+mod w5_slow_history_tests {
+    use super::*;
+
+    #[test]
+    fn priority_history_is_bounded_deduplicated_and_validated() {
+        let mut lines = format!("{OBSERVED_W4_STALL}\ninvalid\n1234\n");
+        for i in 0..256u128 {
+            lines.push_str(&format!("{i:032x}\n{i:032x}\n"));
+        }
+        let keys = parse_slow_history(lines.as_bytes());
+        assert_eq!(keys.len(), SLOW_MAX);
+        assert!(keys.contains(OBSERVED_W4_STALL));
+        assert!(keys.contains(&format!("{:032x}", 0)));
+        assert!(keys.iter().all(|k| valid_slow_key(k)));
+        assert!(!keys.contains("invalid"));
+        assert!(!keys.contains(&format!("{:032x}", 255)));
+    }
+
+    #[test]
+    fn torn_key_does_not_replace_observed_stall() {
+        let keys = parse_slow_history(b"abcd\n1234567890abcdef1234567890abcdef\nff");
+        assert_eq!(keys.len(), 2);
+        assert!(keys.contains(OBSERVED_W4_STALL));
+        assert!(keys.contains("1234567890abcdef1234567890abcdef"));
+    }
+}
+
 /// Whether anything waits for a save.
 pub(crate) fn waiting() -> bool {
     NOTED
