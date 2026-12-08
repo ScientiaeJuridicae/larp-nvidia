@@ -382,30 +382,98 @@ struct Small {
     used: u16,
 }
 
-/// The longest run of free slots in a small page's bitmap: its start and
-/// length.
+/// Streaming rewrite: examine contiguous free runs rather than every slot.
+/// Retain the original lowest-address tie break, including an empty page.
 fn longest_free(used: u16) -> (u32, u32) {
-    let (mut best, mut at, mut run) = ((0, 0), 0, 0);
-    for slot in 0..16 {
-        if used >> slot & 1 == 0 {
-            if run == 0 {
-                at = slot;
-            }
-            run += 1;
-            if run > best.1 {
-                best = (at, run);
-            }
-        } else {
-            run = 0;
+    let mut free = u32::from(!used);
+    let mut best = (0, 0);
+    while free != 0 {
+        let at = free.trailing_zeros();
+        let len = (free >> at).trailing_ones();
+        if len > best.1 {
+            best = (at, len);
         }
+        free &= !(((1u32 << len) - 1) << at);
     }
     best
 }
 
-/// The first run of `n` free slots in a small page's bitmap.
+/// First run of n free slots. Intersect power-of-two spans instead of
+/// scanning all candidate offsets. The least set bit is the original
+/// first-fit answer. Widening to u32 also avoids shifts by 16 on u16.
 fn first_fit(used: u16, n: u32) -> Option<u32> {
-    let mask = ((1u32 << n) - 1) as u16;
-    (0..=16 - n).find(|&slot| used & (mask << slot) == 0)
+    if !(1..=16).contains(&n) {
+        return None;
+    }
+    let mut span = u32::from(!used);
+    let mut starts = span;
+    let (mut left, mut width, mut offset) = (n, 1, 0);
+    while left != 0 {
+        if left & 1 != 0 {
+            starts &= span >> offset;
+            offset += width;
+        }
+        left >>= 1;
+        if left != 0 {
+            span &= span >> width;
+            width *= 2;
+        }
+    }
+    (starts != 0).then(|| starts.trailing_zeros())
+}
+
+/// Exact-run index, split by CPU/GPU class. Each bucket caches its lowest
+/// page; selecting a fit no longer traverses a tree in each candidate
+/// bucket. Updating an unchanged run leaves its bucket alone.
+struct RunIndex {
+    buckets: [[BTreeSet<u32>; 17]; 2],
+    first: [[Option<u32>; 17]; 2],
+}
+
+impl RunIndex {
+    fn new() -> Self {
+        Self {
+            buckets: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
+            first: [[None; 17]; 2],
+        }
+    }
+
+    fn key(s: Small) -> (usize, usize) {
+        (usize::from(s.gpu), longest_free(s.used).1 as usize)
+    }
+
+    fn change(&mut self, page: u32, key: (usize, usize), on: bool) {
+        let (class, run) = key;
+        if run == 0 { return; }
+        let set = &mut self.buckets[class][run];
+        let first = &mut self.first[class][run];
+        if on {
+            set.insert(page);
+            if first.is_none_or(|old| page < old) {
+                *first = Some(page);
+            }
+        } else {
+            set.remove(&page);
+            if *first == Some(page) {
+                *first = set.first().copied();
+            }
+        }
+    }
+
+    fn replace(&mut self, page: u32, old: Option<Small>, new: Small) {
+        let next = Self::key(new);
+        let previous = old.map(Self::key);
+        if previous == Some(next) { return; }
+        if let Some(key) = previous {
+            self.change(page, key, false);
+        }
+        self.change(page, next, true);
+    }
+
+    fn lowest(&self, gpu: bool, n: u32) -> Option<u32> {
+        if !(1..=16).contains(&n) { return None; }
+        self.first[usize::from(gpu)][n as usize..].iter().flatten().copied().min()
+    }
 }
 
 /// The buddy allocator over the arena's pages: free blocks by order, each
@@ -474,7 +542,7 @@ struct State {
     /// Small pages by page, and per class (CPU 0, GPU 1) and longest free
     /// run (1 to 16) the pages that have it.
     small: BTreeMap<u32, Small>,
-    runs: [[BTreeSet<u32>; 17]; 2],
+    runs: RunIndex,
     /// Blocks given back while a storage read still wrote them (first
     /// page, order and committed pages): free again once it does not
     /// ([`State::settle`]).
@@ -517,7 +585,7 @@ impl State {
             buddy: Buddy::new(pages),
             blocks: BTreeMap::new(),
             small: BTreeMap::new(),
-            runs: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
+            runs: RunIndex::new(),
             resting: Vec::new(),
             counted: 0,
         }
@@ -678,24 +746,9 @@ impl State {
         Some(b)
     }
 
-    fn index(&mut self, page: u32, s: Small, on: bool) {
-        let run = if s.used == u16::MAX { 0 } else { longest_free(s.used).1 } as usize;
-        if run == 0 {
-            return;
-        }
-        let set = &mut self.runs[usize::from(s.gpu)][run];
-        if on {
-            set.insert(page);
-        } else {
-            set.remove(&page);
-        }
-    }
-
     fn set_small(&mut self, page: u32, s: Small) {
-        if let Some(old) = self.small.insert(page, s) {
-            self.index(page, old, false);
-        }
-        self.index(page, s, true);
+        let old = self.small.insert(page, s);
+        self.runs.replace(page, old, s);
     }
 
     /// `n` slots (1 to 16) in a small page of the class, from an existing
@@ -703,9 +756,7 @@ impl State {
     /// unless it stands at the budget.
     fn slots(&mut self, t: &Locked, n: u32, gpu: bool) -> Option<usize> {
         if n <= 15 {
-            let found = (n as usize..=16)
-                .filter_map(|run| self.runs[usize::from(gpu)][run].first().copied())
-                .min();
+            let found = self.runs.lowest(gpu, n);
             if let Some(page) = found {
                 let mut s = self.small[&page];
                 let slot = first_fit(s.used, n).expect("a page indexed by its longest free run has it");
@@ -788,7 +839,7 @@ impl State {
             self.set_small(page, s);
             return;
         }
-        self.index(page, self.small[&page], false);
+        self.runs.change(page, RunIndex::key(self.small[&page]), false);
         self.small.remove(&page);
         self.give(page, 0, 1);
         t.set_used(t.used().wrapping_sub(PAGE as u64));
@@ -1196,6 +1247,26 @@ pub(crate) fn line(frames: f64) {
         room: n[REFUSED_ROOM],
         room_bytes: n[REFUSED_ROOM_BYTES],
     };
+    // A separate interval report, independent of the existing 60-second
+    // warning aggregation. Never walk the allocation registry or take its
+    // lock just for this telemetry.
+    static STREAM_TRACE: OnceLock<bool> = OnceLock::new();
+    if *STREAM_TRACE.get_or_init(|| !std::env::var("LARP_CUSTOM_STREAM_TRACE").is_ok_and(|s| s == "0")) {
+        let (used, budget) = title_use();
+        tracing::info!(
+            frames,
+            budget_refusals = refused.budget,
+            room_refusals = refused.room,
+            budget_refused_bytes = refused.budget_bytes,
+            room_refused_bytes = refused.room_bytes,
+            used_bytes = used,
+            budget_bytes = budget,
+            committed_bytes = COMMITTED.load(Relaxed),
+            system_ms = n[SYSTEM_NS] as f64 / 1e6,
+            storage_check_ms = n[IN_FLIGHT_NS] as f64 / 1e6,
+            "custom rewrite: streaming interval"
+        );
+    }
     let said = if must_note(refused, REFUSALS_HELD.load(Relaxed)) {
         let mut r = REFUSALS.lock().unwrap_or_else(|e| e.into_inner());
         let said = r.note(std::time::Instant::now(), refused);
@@ -1424,5 +1495,54 @@ mod tests {
             r.note(t0 + REFUSALS_EVERY, Refused::default()),
             Some((refused(1, u64::MAX, 0, 0), Some(REFUSALS_EVERY)))
         );
+    }
+}
+
+#[cfg(test)]
+mod rewrite_index_tests {
+    use super::*;
+
+    fn reference_fit(used: u16, n: u32) -> Option<u32> {
+        let mask = ((1u32 << n) - 1) as u16;
+        (0..=16 - n).find(|&at| used & (mask << at) == 0)
+    }
+
+    #[test]
+    fn every_bitmap_and_request_matches_original_first_fit() {
+        for used in 0..=u16::MAX {
+            let mut best = (0, 0);
+            for n in 1..=16 {
+                let expected = reference_fit(used, n);
+                assert_eq!(first_fit(used, n), expected, "used={used:#06x} n={n}");
+                if let Some(at) = expected { best = (at, n); }
+            }
+            assert_eq!(longest_free(used), best, "used={used:#06x}");
+        }
+    }
+
+    #[test]
+    fn index_matches_linear_oracle_under_updates_removals_and_class_changes() {
+        let mut index = RunIndex::new();
+        let mut pages = BTreeMap::<u32, Small>::new();
+        let mut seed = 0x1234_5678u32;
+        for step in 0..4096u32 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let page = (seed >> 16) % 128;
+            if step % 5 == 0 {
+                if let Some(old) = pages.remove(&page) {
+                    index.change(page, RunIndex::key(old), false);
+                }
+            } else {
+                let new = Small { gpu: seed & 1 != 0, used: (seed >> 8) as u16 };
+                let old = pages.insert(page, new);
+                index.replace(page, old, new);
+            }
+            for gpu in [false, true] {
+                for n in 1..=16 {
+                    let expected = pages.iter().find(|(_, s)| s.gpu == gpu && reference_fit(s.used, n).is_some()).map(|(&p, _)| p);
+                    assert_eq!(index.lowest(gpu, n), expected);
+                }
+            }
+        }
     }
 }
