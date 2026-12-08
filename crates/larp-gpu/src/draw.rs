@@ -494,6 +494,9 @@ pub(crate) struct State {
     scratch: Scratch,
     /// Host copies the list's draws found by address ([`Memo`]).
     memo: Memo,
+    /// Bounded per-list memo of pipeline usage notifications. Collisions
+    /// merely re-notify; actual pipeline binding and lifetime are unchanged.
+    noted_pipelines: PipelineNotes,
     /// What the host list's vertex buffers and its index buffer were recorded
     /// from ([`InputKey`]); none: the next draw that reads them records them.
     input_vertex: Option<InputKey>,
@@ -2323,10 +2326,12 @@ impl State {
             part,
             scratch,
             memo,
+            noted_pipelines,
             input_vertex,
             input_index,
             input_copies,
         } = self;
+        *noted_pipelines = PipelineNotes::default();
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
         }
@@ -3298,7 +3303,9 @@ impl State {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = p.pso.as_raw() as usize;
-            list.used_pipeline(&p.name);
+            if self.noted_pipelines.note(list.id(), self.host_pipeline) {
+                list.used_pipeline(&p.name);
+            }
             // The title may release the pipeline before it submits the list.
             list.keep(&p.pso);
             list.keep(&p.root);
@@ -7993,5 +8000,56 @@ mod hud_scissors_reuse_tests {
         map_hud_scissors_into(&mut output, &[], viewport);
         assert!(output.is_empty());
         assert_eq!(output.capacity(), capacity);
+    }
+}
+
+/// Each host list keeps the PSO alive, so its pointer cannot be reused for
+/// another PSO while that list is open. This is only a hint cache for the
+/// idempotent pipeline usage notification; a collision is a miss.
+#[derive(Default)]
+struct PipelineNotes {
+    list: u64,
+    slots: [usize; 32],
+}
+
+impl PipelineNotes {
+    fn note(&mut self, list: u64, pso: usize) -> bool {
+        if self.list != list {
+            self.list = list;
+            self.slots.fill(0);
+        }
+        if pso == 0 {
+            return true;
+        }
+        let mixed = pso ^ (pso >> 9) ^ (pso >> 17);
+        let at = (mixed >> 3) & (self.slots.len() - 1);
+        let old = std::mem::replace(&mut self.slots[at], pso);
+        old != pso
+    }
+}
+
+#[cfg(test)]
+mod custom_pipeline_note_tests {
+    use super::PipelineNotes;
+
+    #[test]
+    fn repeat_is_skipped_but_new_list_is_not() {
+        let mut memo = PipelineNotes::default();
+        assert!(memo.note(1, 0x1000));
+        assert!(!memo.note(1, 0x1000));
+        assert!(memo.note(2, 0x1000));
+        assert!(!memo.note(2, 0x1000));
+        memo = PipelineNotes::default();
+        assert!(memo.note(2, 0x1000));
+    }
+
+    #[test]
+    fn distinct_pipelines_are_never_false_hits() {
+        let mut memo = PipelineNotes::default();
+        for i in 1..=1024 {
+            assert!(memo.note(1, i * 4096));
+        }
+        assert!(!memo.note(1, 1024 * 4096));
+        assert!(memo.note(1, 0));
     }
 }
