@@ -179,6 +179,11 @@ impl Pending {
         // are also kept resident unless opted out or Windows commit headroom is low.
         let compute = self.computes();
         let keep_drawn = !compute && keep_drawn_pipeline(&self.key);
+        let priority = !compute && slow_priority(&self.key);
+        if priority {
+            refresh_drawn_commit_guard();
+        }
+        let keep_slow = priority && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
         // A quad mask variant is kept once made, under the same commit
         // guard as the drawn ones: the runs list a few hundred
         // (`super::created::note_quad`) and make them while the title is
@@ -191,7 +196,7 @@ impl Pending {
         // commit guard as the drawn ones and the quad mask variants.
         let world = !compute
             && kept_under_commit_guard(self.world.load(Ordering::Relaxed), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
-        let keep_resident = compute || keep_quad || keep_graphics_pipelines() || keep_drawn || world;
+        let keep_resident = compute || keep_quad || keep_graphics_pipelines() || keep_drawn || world || keep_slow;
         let warming = self.needs_blob_only(keep_resident);
         // A pipeline made only for its blob, whose blob the warm manifest
         // names and is on disk, is passed over without being described
@@ -254,7 +259,10 @@ impl Pending {
             }
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             let prev = kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
-            if (keep_drawn || keep_quad || world) && made.is_some() && (prev + 1).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
+            if keep_slow && made.is_some() {
+                tracing::info!(pso = %self.key, "custom W5: slow graphics pipeline made resident");
+            }
+            if (keep_drawn || keep_quad || world || keep_slow) && made.is_some() && (prev + 1).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
                 refresh_drawn_commit_guard();
             }
             let _ = self.made.set(made);
@@ -536,6 +544,10 @@ fn keeps_quad_variant(is_quad_variant: bool, commit_low: bool) -> bool {
 /// [`world_load_may_mark`]).
 fn kept_under_commit_guard(wanted: bool, commit_low: bool) -> bool {
     wanted && !commit_low
+}
+
+fn slow_priority(key: &str) -> bool {
+    keep_drawn_pipelines_enabled() && super::created::slow_history().contains(key)
 }
 
 fn keep_drawn_pipeline(key: &str) -> bool {
@@ -905,6 +917,9 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     let waited = started.elapsed();
     BLOCKED_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
     if long_in_play(waited, holding_input()) {
+        if !p.computes() && p.made.get().is_some_and(|made| made.is_some()) {
+            super::created::note_slow(p.key());
+        }
         // Said for the first 16 and then at each power of two: which pipeline
         // a frame of the world stood for, and whether this thread made it.
         static SAID: AtomicU64 = AtomicU64::new(0);
@@ -1448,6 +1463,10 @@ fn in_world_load(hooked: bool, hold: bool, phases_done: bool, hold_ended_ms: u64
 /// `LARP_QUAD_PREWARM=1` ([`quad_prewarm`]) adds the variant of every
 /// pipeline that can take the mask.
 fn listed() {
+    // Read the bounded priority history outside the queue lock.
+    if keep_drawn_pipelines_enabled() {
+        let _ = super::created::slow_history();
+    }
     HOLD.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
@@ -1860,6 +1879,10 @@ impl Queue {
             self.requested.push_back(p.clone());
         } else if p.computes() {
             self.compute_queued.push_back(p.clone());
+        } else if slow_priority(p.key()) {
+            // Still behind real draw requests and compute; ahead of other
+            // graphics warmup. Does not pretend that a draw has requested it.
+            self.queued.push_front(p.clone());
         } else {
             self.queued.push_back(p.clone());
         }
@@ -2498,7 +2521,7 @@ fn preload_done(made: u64) {
     }
     let not_written = super::blobs::queued_writes();
     tracing::info!(made, blobs_not_written = not_written, "pipelines: preload done, leaving");
-    std::process::exit(0);
+    std::process::exit(if not_written == 0 { 0 } else { 1 });
 }
 
 const PRELOAD_FLUSH_S: u64 = 120;
