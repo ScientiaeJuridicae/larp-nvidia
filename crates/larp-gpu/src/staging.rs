@@ -193,9 +193,16 @@ impl Staging {
     /// submission `number`: the arena is used again once that one has
     /// finished. Nothing for a buffer of its own.
     pub(crate) fn taken(&mut self, arena: Option<usize>, number: u64) {
+        self.taken_many(arena, number, 1);
+    }
+
+    /// Equivalent to taking each of these cuts at the same submission.
+    /// No cut may be recycled before that submission finishes.
+    pub(crate) fn taken_many(&mut self, arena: Option<usize>, number: u64, cuts: u32) {
+        if cuts == 0 { return; }
         if let Some(i) = arena {
             let usage = &mut self.arenas[i].as_mut().unwrap().usage;
-            usage.waiting = usage.waiting.saturating_sub(1);
+            usage.waiting = usage.waiting.saturating_sub(cuts);
             usage.sent_in = usage.sent_in.max(number);
         }
     }
