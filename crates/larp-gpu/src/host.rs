@@ -8065,6 +8065,11 @@ impl Host {
                 }
             }
             self.copy_send_refs(number, &copies);
+            // Signal this completed enqueue before CPU retirement bookkeeping
+            // and the graphics-queue readback uploads below. Consumers still
+            // wait through behind_copies, which also signals any later copies.
+            // No extra GPU wait or earlier release of upload resources.
+            self.signal_copies();
             drop(copies);
             if !pieces.is_empty() {
                 crate::pieces::sent(&pieces);
