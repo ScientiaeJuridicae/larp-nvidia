@@ -3084,6 +3084,68 @@ mod indexed_table_tests {
     }
 }
 
+// Within one record_jobs call the source buffers are read-only during
+// the decode passes; their refreshes precede the passes, and builds
+// follow them. Equal full input keys therefore produce identical output.
+// Never share across calls, lists or submissions, or between shader kinds.
+struct DecodePlan<K> {
+    seen: HashMap<K, u64>,
+    entries: Vec<(u64, bool)>,
+}
+impl<K: Eq + std::hash::Hash> DecodePlan<K> {
+    fn new() -> Self { Self { seen: HashMap::new(), entries: Vec::new() } }
+    fn add(&mut self, key: K, bytes: u64, end: &mut u64) {
+        if bytes != 0 && let Some(&offset) = self.seen.get(&key) {
+            self.entries.push((offset, false));
+            return;
+        }
+        let offset = *end;
+        *end += bytes;
+        // Bound hash-map memory. Zero-size passes keep original behaviour.
+        if bytes != 0 && self.seen.len() < 4096 {
+            self.seen.insert(key, offset);
+        }
+        self.entries.push((offset, true));
+    }
+}
+
+static REUSED_DECODES: AtomicU64 = AtomicU64::new(0);
+static REUSED_DECODE_BYTES: AtomicU64 = AtomicU64::new(0);
+static REUSED_LIVE_UPLOADS: AtomicU64 = AtomicU64::new(0);
+static REUSED_LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+mod w6_decode_plan_tests {
+    use super::*;
+    #[test]
+    fn exact_keys_share_only_nonempty_output_within_plan() {
+        let mut end = 0;
+        let mut p = DecodePlan::new();
+        p.add((100u64, 4u64, 32u32, false), 256, &mut end);
+        p.add((100, 4, 32, false), 256, &mut end);
+        p.add((100, 4, 32, true), 256, &mut end);
+        p.add((100, 8, 32, false), 256, &mut end);
+        p.add((100, 4, 0, false), 0, &mut end);
+        p.add((100, 4, 0, false), 0, &mut end);
+        assert_eq!(p.entries, [(0,true),(0,false),(256,true),(512,true),(768,true),(768,true)]);
+        assert_eq!(end, 768);
+        let mut next = DecodePlan::new();
+        next.add((100, 4, 32, false), 256, &mut end);
+        assert_eq!(next.entries, [(768,true)]);
+    }
+    #[test]
+    fn bounded_plan_does_not_alias_untracked_inputs() {
+        let mut end = 0;
+        let mut p = DecodePlan::new();
+        for i in 0..4097 { p.add(i, 256, &mut end); }
+        p.add(4096, 256, &mut end);
+        p.add(0, 256, &mut end);
+        assert_eq!(p.seen.len(), 4096);
+        assert_eq!(p.entries[4097], (4097*256,true));
+        assert_eq!(p.entries[4098], (0,false));
+    }
+}
+
 /// [`record`] on the host list `l`; whether a pass of ours ran.
 fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool) -> bool {
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
@@ -3094,13 +3156,19 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     // Decoded indices ([`decoded_indices`]) and positions (12 bytes a vertex): one buffer for
     // the call.
-    let decoded: u64 = jobs
-        .iter()
-        .flat_map(|j| {
-            let indices = j.decodes.iter().map(|d| decoded_indices(d.2));
-            indices.chain(j.positions.iter().map(|p| (u64::from(p.2) * 12).next_multiple_of(256)))
-        })
-        .sum();
+    let mut decoded = 0u64;
+    let mut indices = DecodePlan::new();
+    let mut positions = DecodePlan::new();
+    for job in &jobs {
+        for &(_, source, triangles, swap) in &job.decodes {
+            indices.add((source, triangles, swap), decoded_indices(triangles), &mut decoded);
+        }
+    }
+    for job in &jobs {
+        for &(_, source, vertices, stride) in &job.positions {
+            positions.add((source, vertices, stride), (u64::from(vertices) * 12).next_multiple_of(256), &mut decoded);
+        }
+    }
     let mut passes = false;
     let mut written: Vec<ID3D12Resource> = Vec::new();
     if decoded > 0
@@ -3108,12 +3176,21 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     {
         // SAFETY: a live buffer.
         let base = unsafe { out.GetGPUVirtualAddress() };
-        let mut at = 0u64;
+        let mut index_plan = indices.entries.into_iter();
+        let mut position_plan = positions.entries.into_iter();
+        let mut saved = (0u64, 0u64);
         if jobs.iter().any(|j| !j.decodes.is_empty()) {
             ready.decode.bind(l);
         }
         for job in &mut jobs {
             for &(g, (source, bias), triangles, swap) in &job.decodes {
+                let (at, first) = index_plan.next().expect("index decode plan");
+                job.geometries[g].Anonymous.Triangles.IndexBuffer = base + at;
+                if !first {
+                    saved.0 += 1;
+                    saved.1 += decoded_indices(triangles);
+                    continue;
+                }
                 // SAFETY: an open list, live buffers (the copy is held by the list).
                 unsafe {
                     let constants = [triangles, u32::from(swap), bias as u32, 0];
@@ -3121,9 +3198,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     l.list.SetComputeRootShaderResourceView(1, source);
                     l.list.SetComputeRootUnorderedAccessView(2, base + at);
                     l.list.Dispatch(triangles.div_ceil(2).div_ceil(64).max(1), 1, 1);
-                    job.geometries[g].Anonymous.Triangles.IndexBuffer = base + at;
                 }
-                at += decoded_indices(triangles);
                 C[C_DECODED].fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -3132,6 +3207,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         }
         for job in &mut jobs {
             for &(g, (source, bias), vertices, stride) in &job.positions {
+                let (at, first) = position_plan.next().expect("position decode plan");
+                job.geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = base + at;
+                if !first {
+                    saved.0 += 1;
+                    saved.1 += (u64::from(vertices) * 12).next_multiple_of(256);
+                    continue;
+                }
                 // SAFETY: an open list, live buffers (the copy is held by the list).
                 unsafe {
                     let constants = [vertices, stride, bias as u32, 0];
@@ -3139,13 +3221,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     l.list.SetComputeRootShaderResourceView(1, source);
                     l.list.SetComputeRootUnorderedAccessView(2, base + at);
                     l.list.Dispatch(vertices.div_ceil(64).max(1), 1, 1);
-                    job.geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = base + at;
                 }
-                at += (u64::from(vertices) * 12).next_multiple_of(256);
                 C[C_POSITIONS].fetch_add(1, Ordering::Relaxed);
                 C[C_POSITION_VERTICES].fetch_add(u64::from(vertices), Ordering::Relaxed);
             }
         }
+        REUSED_DECODES.fetch_add(saved.0, Ordering::Relaxed);
+        REUSED_DECODE_BYTES.fetch_add(saved.1, Ordering::Relaxed);
         passes = true;
         written.push(out);
     } else if decoded > 0 {
@@ -3162,6 +3244,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // level's instance array. Entries stay in job-index order for the cursor below.
     type InstanceTable = (ID3D12Resource, Arc<Holds>, Arc<Vec<Arc<Range>>>);
     let mut tables: Vec<(usize, InstanceTable)> = Vec::new();
+    let mut uploaded_live: Option<(Arc<Live>, u64, u64)> = None;
     for (k, job) in jobs.iter_mut().enumerate() {
         // (an empty top level has its array too: a list recorded while it was empty binds it, and
         // may run after a build with instances)
@@ -3180,14 +3263,27 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let live = live();
         let (table, offsets, holds) = (&live.table, &live.offsets, live.holds.clone());
         let ranges = live.ranges.clone();
-        let bytes = (table.len() as u64 * 8).max(16);
-        let Some((table_gpu, data)) = l.scratch(bytes) else { continue };
-        // SAFETY: `bytes` of upload memory the list holds; the table fits.
-        unsafe { std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), data, table.len() * 8) };
-        let bytes = (offsets.len() as u64 * 4).max(16);
-        let Some((offsets_gpu, data)) = l.scratch(bytes) else { continue };
-        // SAFETY: `bytes` of upload memory the list holds; the offsets fit.
-        unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4) };
+        // Both arrays are immutable in a Live snapshot. Reuse their
+        // upload addresses only on this list and in this call, and hold
+        // the Arc so pointer identity cannot be recycled.
+        let (table_gpu, offsets_gpu) = if let Some((_, t, o)) =
+            uploaded_live.as_ref().filter(|(old, _, _)| Arc::ptr_eq(old, &live))
+        {
+            REUSED_LIVE_UPLOADS.fetch_add(1, Ordering::Relaxed);
+            REUSED_LIVE_BYTES.fetch_add((table.len() * 8 + offsets.len() * 4) as u64, Ordering::Relaxed);
+            (*t, *o)
+        } else {
+            let bytes = (table.len() as u64 * 8).max(16);
+            let Some((table_gpu, data)) = l.scratch(bytes) else { continue };
+            // SAFETY: scratch is held by this list and the table fits.
+            unsafe { std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), data, table.len() * 8) };
+            let bytes = (offsets.len() as u64 * 4).max(16);
+            let Some((offsets_gpu, data)) = l.scratch(bytes) else { continue };
+            // SAFETY: scratch is held by this list and the offsets fit.
+            unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4) };
+            uploaded_live = Some((live.clone(), table_gpu, offsets_gpu));
+            (table_gpu, offsets_gpu)
+        };
         ready.copies.instances.bind(l);
         l.hold(Box::new(array.clone()));
         #[cfg(feature = "diagnostics")]
