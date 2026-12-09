@@ -719,6 +719,60 @@ pub(crate) fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> 
     out
 }
 
+// W6: both inputs are sorted, disjoint unions. Walk the busy union once
+// instead of cloning and sorting all its ranges for every requested range.
+// Retain an overlapping busy range for the next request if it crosses a gap.
+fn outside_many(ranges: &[(usize, usize)], busy: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    let busy = joined(busy);
+    let mut out = Vec::with_capacity(ranges.len());
+    let mut j = 0;
+    for &(lo, hi) in ranges {
+        let mut at = lo;
+        while j < busy.len() && busy[j].1 <= at {
+            j += 1;
+        }
+        while j < busy.len() && busy[j].0 < hi {
+            let (a, b) = busy[j];
+            if a > at { out.push((at, a)); }
+            at = at.max(b);
+            if b >= hi { break; }
+            j += 1;
+        }
+        if at < hi { out.push((at, hi)); }
+    }
+    out
+}
+
+#[cfg(test)]
+mod w6_range_tests {
+    use super::*;
+
+    #[test]
+    fn batch_subtraction_matches_individual_ranges() {
+        let mut seed = 73u64;
+        for _ in 0..4096 {
+            let mut next = || {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (seed >> 32) as usize
+            };
+            let mut ranges = Vec::new();
+            let mut busy = Vec::new();
+            for _ in 0..(next() % 32) {
+                let a = next() % 1024;
+                ranges.push((a, a + 1 + next() % 100));
+            }
+            for _ in 0..(next() % 48) {
+                let a = next() % 1024;
+                busy.push((a, a + 1 + next() % 150));
+            }
+            let ranges = joined(ranges);
+            let expected: Vec<_> = ranges.iter()
+                .flat_map(|&(lo, hi)| outside(lo, hi, busy.clone())).collect();
+            assert_eq!(outside_many(&ranges, busy), expected);
+        }
+    }
+}
+
 /// Snapshot memory kept for reuse (already touched, so no page faults).
 static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
@@ -3090,6 +3144,15 @@ impl Shadow {
         }
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
+        // Preserve the original behaviour for now: an overlapping owned
+        // range is not necessarily in this mirror's backing resource.
+        // Record context without suppressing the existing stale-read error.
+        if crate::regions::touches_taken(from, to - from) {
+            tracing::warn!(shadow_start = self.start, shadow_len = self.len,
+                shadow_owned = self.owned, carded = self.card.is_some(),
+                from, to, frame = crate::frame::current(),
+                "custom W6: mirror refresh overlaps GPU-owned title range");
+        }
         crate::host::copy_mapped(at, from as *const u8, to - from, false);
         self.card_changed(from - start, to - start);
         to - from
@@ -3112,7 +3175,7 @@ impl Shadow {
             return (0, 0, 0);
         };
         let busy = self.busy(from, to);
-        let free: Vec<(usize, usize)> = ranges.iter().flat_map(|&(lo, hi)| outside(lo, hi, busy.clone())).collect();
+        let free = outside_many(&ranges, busy);
         let mut copied = 0;
         for &(lo, hi) in &free {
             // Final ranges there (`crate::finals`): taken once per
