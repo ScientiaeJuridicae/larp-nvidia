@@ -700,6 +700,24 @@ impl Module {
                     *changed = true;
                     return None;
                 }
+                // W6: successive equal-direction integer shifts with constant
+                // amounts can be replaced by one shift when the total is
+                // strictly below the width. Do not introduce an out-of-range
+                // shift or change a floating point operation.
+                if matches!(op, Bin::Shl | Bin::LShr | Bin::AShr)
+                    && let Some(outer) = kb.filter(|&k| k > 0 && k < u64::from(bits))
+                    && let V::Inst(inner) = a
+                    && let Op::Bin(inner_op, value, shift) = self.insts[inner as usize].op
+                    && inner_op == op
+                    && let Some((_, inner_amount)) = self.int_k(shift)
+                    && inner_amount > 0 && inner_amount < u64::from(bits)
+                    && inner_amount + outer < u64::from(bits)
+                {
+                    let imm = self.k(ty, bits, inner_amount + outer);
+                    self.insts[i as usize].op = Op::Bin(op, value, imm);
+                    *changed = true;
+                    return None;
+                }
                 // Collapse successive OR/XOR constant masks without moving
                 // work across a branch. Leave AND chains alone: the existing
                 // pixel wave32 lane-mask regression test requires the explicit
@@ -1999,6 +2017,30 @@ mod w4_integer_tests {
                 let outer = if reverse { m.bin(block, op, b, inner) } else { m.bin(block, op, inner, b) };
                 assert_eq!(rewrite(&mut m, outer), (None, true));
                 assert_eq!(binary(&m, outer), (op, x, expected));
+            }
+        }
+    }
+
+    #[test]
+    fn shift_chains_fold_only_with_defined_total() {
+        for bits in [8, 16, 32, 64] {
+            let mut m = Module::default();
+            let ty = m.int(bits);
+            let b = m.new_block();
+            let x = m.phi(b, ty);
+            let one = m.k(ty, bits, 1);
+            let two = m.k(ty, bits, 2);
+            let limit = m.k(ty, bits, u64::from(bits - 1));
+            for op in [Bin::Shl, Bin::LShr, Bin::AShr] {
+                let a = m.bin(b, op, x, one);
+                let v = m.bin(b, op, a, two);
+                assert_eq!(rewrite(&mut m, v), (None, true));
+                assert_eq!(binary(&m, v), (op, x, 3));
+                let v = m.bin(b, op, a, limit);
+                assert_eq!(rewrite(&mut m, v), (None, false));
+                let other = if op == Bin::Shl { Bin::LShr } else { Bin::Shl };
+                let v = m.bin(b, other, a, two);
+                assert_eq!(rewrite(&mut m, v), (None, false));
             }
         }
     }
