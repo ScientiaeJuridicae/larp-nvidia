@@ -107,7 +107,51 @@ pub(crate) fn noted(table: u64) -> Option<u64> {
 /// What describes `table`, bound with no fill of the calling thread's
 /// before it: the persistent table at that address, else nothing.
 pub(crate) fn unfilled(table: u64) -> Described {
-    persistent().and_then(|p| p.at(table)).map_or(Described::None, Described::Persistent)
+    // Do not memoize before the title has constructed its persistent
+    // table catalog. After publication the addresses and indices never
+    // change; only the independent write counts do.
+    let Some(p) = persistent() else { return Described::None };
+    thread_local! {
+        static PERSISTENT_MEMO: [Cell<Option<(u64, Option<u32>)>>; 32] =
+            const { [const { Cell::new(None) }; 32] };
+    }
+    let index = PERSISTENT_MEMO.with(|memo| {
+        // Access one slot, not a copy of the whole array.
+        let slot = table_slot(table);
+        let mut entry = memo[slot].get();
+        let index = memo_table(&mut entry, table, || p.at(table));
+        memo[slot].set(entry);
+        index
+    });
+    index.map_or(Described::None, Described::Persistent)
+}
+
+fn table_slot(table: u64) -> usize {
+    ((table >> 5) ^ (table >> 14) ^ (table >> 23)) as usize & 31
+}
+
+fn memo_table(slot: &mut Option<(u64, Option<u32>)>, table: u64, find: impl FnOnce() -> Option<u32>) -> Option<u32> {
+    if let Some((key, index)) = *slot && key == table {
+        return index;
+    }
+    let index = find();
+    *slot = Some((table, index));
+    index
+}
+
+#[cfg(test)]
+mod w6_descriptor_memo_tests {
+    use super::*;
+
+    #[test]
+    fn matches_full_address_and_caches_misses_only_after_publication() {
+        let mut slot = None;
+        assert_eq!(memo_table(&mut slot, 32, || Some(7)), Some(7));
+        assert_eq!(memo_table(&mut slot, 32, || panic!("hit queried")), Some(7));
+        assert_eq!(memo_table(&mut slot, 64, || None), None);
+        assert_eq!(memo_table(&mut slot, 64, || panic!("miss queried")), None);
+        assert_eq!(memo_table(&mut slot, 32, || Some(7)), Some(7));
+    }
 }
 
 /// The size in slots of the table `described` describes, with its entries
