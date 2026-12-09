@@ -2467,6 +2467,84 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
     Some(job)
 }
 
+// A top-level prebuild has no geometry array; its only variable inputs
+// here are the count, flags and the presence of instance descriptors (the
+// latter is determined by count). The device is the process's singleton
+// Ready; no cache persists across devices or driver changes.
+const TOP_SIZE_SLOTS: usize = 64;
+type TopSize = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO;
+
+fn top_size_slot(flags: u32, count: u32) -> usize {
+    (flags.wrapping_mul(0x9e37_79b9) ^ count.wrapping_mul(0x85eb_ca6b)).rotate_right(11) as usize
+        & (TOP_SIZE_SLOTS - 1)
+}
+
+fn top_size_cached(
+    flags: u32,
+    count: u32,
+    query: impl FnOnce() -> TopSize,
+) -> TopSize {
+    thread_local! {
+        static TOP_SIZES: std::cell::RefCell<[Option<(u32, u32, TopSize)>; TOP_SIZE_SLOTS]> =
+            const { std::cell::RefCell::new([None; TOP_SIZE_SLOTS]) };
+    }
+    let slot = top_size_slot(flags, count);
+    if let Some((_, _, info)) = TOP_SIZES.with(|c| c.borrow()[slot].filter(|v| v.0 == flags && v.1 == count)) {
+        return info;
+    }
+    let info = query();
+    // Do not remember an unsupported or failed result.
+    if info.ResultDataMaxSizeInBytes != 0 {
+        TOP_SIZES.with(|c| c.borrow_mut()[slot] = Some((flags, count, info)));
+    }
+    info
+}
+
+fn host_prebuild(
+    ready: &Ready,
+    top: bool,
+    flags: u32,
+    count: u32,
+    geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
+) -> TopSize {
+    let instances = if top && count > 0 { ready.empty_gpu } else { 0 };
+    let query = || {
+        let inputs = host_inputs(top, flags, count, geometries, instances);
+        let mut info = TopSize::default();
+        // SAFETY: inputs' descriptions are alive; the API reads no GPU address.
+        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+        info
+    };
+    if top { top_size_cached(flags, count, query) } else { query() }
+}
+
+#[cfg(test)]
+mod w6_prebuild_tests {
+    use super::*;
+
+    #[test]
+    fn caches_exact_top_inputs_and_not_failed_queries() {
+        let calls = std::cell::Cell::new(0);
+        let query = |size| {
+            calls.set(calls.get() + 1);
+            TopSize {
+                ResultDataMaxSizeInBytes: size,
+                ScratchDataSizeInBytes: size + 256,
+                UpdateScratchDataSizeInBytes: size + 512,
+            }
+        };
+        let f = 17;
+        let n = 12345;
+        assert_eq!(top_size_cached(f, n, || query(4096)).ResultDataMaxSizeInBytes, 4096);
+        assert_eq!(top_size_cached(f, n, || query(8192)).UpdateScratchDataSizeInBytes, 4608);
+        assert_eq!(calls.get(), 1);
+        assert_eq!(top_size_cached(f + 1, n, || query(8192)).ResultDataMaxSizeInBytes, 8192);
+        assert_eq!(top_size_cached(f, n + 1, || query(0)).ResultDataMaxSizeInBytes, 0);
+        assert_eq!(top_size_cached(f, n + 1, || query(2048)).ResultDataMaxSizeInBytes, 2048);
+        assert_eq!(calls.get(), 4);
+    }
+}
+
 /// The host's sizes of `job` built in full (an update's scratch beside them), into
 /// [`Job::info`]: the prebuild of the inputs the build will take, with the addresses the
 /// build sets later (transforms, decoded indices and positions, the instances) present.
@@ -2482,10 +2560,7 @@ fn size_job(ready: &Ready, job: &mut Job) {
     for g in job.positions.iter().map(|p| p.0) {
         geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
     }
-    let instances = if job.top && job.count > 0 { stand_in } else { 0 };
-    let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &geometries, instances);
-    // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-    unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
+    job.info = host_prebuild(ready, job.top, job.flags & !0x20, job.count, &geometries);
 }
 
 thread_local! {
@@ -2687,11 +2762,7 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
                 geometries.push(describe(h.descs + i * 56, stand_in)?.desc);
             }
         }
-        let instances = if h.top && h.count > 0 { stand_in } else { 0 };
-        let inputs = host_inputs(h.top, h.flags, h.count, &geometries, instances);
-        let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-        // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+        let info = host_prebuild(ready, h.top, h.flags, h.count, &geometries);
         Ok((h.top, h.top.then_some(h.count), info))
     });
     match sized {
