@@ -696,7 +696,8 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
         let (items, state, cluster_spans, run_map, scratch, gen_ctr) = &mut *cell.borrow_mut();
         items.clear();
         if items.capacity() < n {
-            items.reserve(n - items.capacity());
+            // Vec::reserve is relative to length (zero after clear), not capacity.
+            items.reserve(n);
         }
         let mut any_zero = false;
         for i in 0..n {
@@ -11136,7 +11137,12 @@ impl Host {
         // console's GPU reads them when the list runs.
         // Each object goes up once a submission however many of its lists used it: every
         // upload lands ahead of all of them and reads the same title memory.
-        let mut sent_objects = std::collections::HashSet::new();
+        // Reuse only the allocation, never the identities across submissions.
+        thread_local! {
+            static OPEN_OBJECT_SCRATCH: std::cell::RefCell<std::collections::HashSet<usize>> =
+                std::cell::RefCell::new(std::collections::HashSet::new());
+        }
+        let mut sent_objects = OPEN_OBJECT_SCRATCH.with(|p| std::mem::take(&mut *p.borrow_mut()));
         for l in runs.iter() {
             // Diagnostics: the list's uses of textures against the title's
             // barriers, in the order of submission.
@@ -11144,7 +11150,7 @@ impl Host {
             crate::barriers::submitted(l);
             let used = l.take_open_uses();
             for object in used.iter().filter(|o| o.in_class()) {
-                if !sent_objects.insert(std::sync::Arc::as_ptr(object)) {
+                if !sent_objects.insert(std::sync::Arc::as_ptr(object) as usize) {
                     continue;
                 }
                 crate::bufobj::lock_event(object);
@@ -11156,6 +11162,10 @@ impl Host {
             if !used.is_empty() {
                 crate::bufobj::submitting(used);
             }
+        }
+        sent_objects.clear();
+        if sent_objects.capacity() <= 4096 {
+            OPEN_OBJECT_SCRATCH.with(|p| *p.borrow_mut() = sent_objects);
         }
         #[cfg(feature = "diagnostics")]
         crate::bufobj::check::sweep();
