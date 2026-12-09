@@ -13799,6 +13799,14 @@ impl Batch {
 /// tables to the region's end), which made copies run at 100-200 MB/s.
 #[track_caller]
 pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
+    copy_mapped_context(dst, src, len, title_dst, None);
+}
+
+#[track_caller]
+pub(crate) fn copy_mapped_context(
+    dst: *mut u8, src: *const u8, len: usize, title_dst: bool,
+    shadow: Option<(u64, u64, bool, bool)>,
+) {
     let _zone = larp_tracy::zone_fine!("copy of title memory");
     // A title copy to or from a piece's address (`crate::pieces`) is made
     // on the card (`crate::list` `copy_owned`); here it is refused.
@@ -13814,6 +13822,11 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     // A source in a buffer the GPU owns (`crate::wcheap`): its bytes there
     // are not the GPU's; counted by reader.
     if crate::regions::touches_taken(src as usize, len) {
+        if let Some((shadow_start, shadow_len, shadow_owned, carded)) = shadow {
+            tracing::warn!(shadow_start, shadow_len, shadow_owned, carded,
+                from = src as usize, len, frame = crate::frame::current(),
+                "custom W6: mirror refresh overlaps GPU-owned title range");
+        }
         crate::regions::stale_read(src as usize, len, std::panic::Location::caller());
     }
     if len == 0 {
