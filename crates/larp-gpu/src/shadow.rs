@@ -3144,16 +3144,10 @@ impl Shadow {
         }
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
-        // Preserve the original behaviour for now: an overlapping owned
-        // range is not necessarily in this mirror's backing resource.
-        // Record context without suppressing the existing stale-read error.
-        if crate::regions::touches_taken(from, to - from) {
-            tracing::warn!(shadow_start = self.start, shadow_len = self.len,
-                shadow_owned = self.owned, carded = self.card.is_some(),
-                from, to, frame = crate::frame::current(),
-                "custom W6: mirror refresh overlaps GPU-owned title range");
-        }
-        crate::host::copy_mapped(at, from as *const u8, to - from, false);
+        // Add context to the existing stale-read check, without doing
+        // another ownership lookup or changing the bytes copied.
+        crate::host::copy_mapped_context(at, from as *const u8, to - from, false,
+            Some((self.start, self.len, self.owned, self.card.is_some())));
         self.card_changed(from - start, to - start);
         to - from
     }
