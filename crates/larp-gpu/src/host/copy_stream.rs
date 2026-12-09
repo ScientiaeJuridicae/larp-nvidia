@@ -166,6 +166,28 @@ mod tests {
     }
 
     #[test]
+    fn indexed_order_shortcut_preserves_original_emission() {
+        let mut seed = 12345u64;
+        for trial in 0..512 {
+            let mut v = Vec::new();
+            for i in 0..(trial % 91 + 3) {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let d = if trial % 2 == 0 { 1 } else { (seed >> 61) as usize };
+                let pos = if trial % 2 == 0 { i as u64 * 8 } else { (seed >> 32) % 256 };
+                v.push((d, 2, pos, i as u64 * 8, 8, 0));
+            }
+            let mut input: Vec<_> = (0..v.len()).collect();
+            let mut sorted = input.clone();
+            sorted.sort_unstable_by_key(|&i| (v[i].0, v[i].1, v[i].2));
+            let mut expected = Vec::new();
+            send(sorted.iter().copied(), |i| v[i], true, |i, n| expected.push((i, n)));
+            let mut got = Vec::new();
+            emit(&mut input, |i| v[i], true, |i, n| got.push((i, n)));
+            assert_eq!(got, expected);
+        }
+    }
+
+    #[test]
     fn direct_and_indexed_emission_agree() {
         let mut seed = 391u64;
         for trial in 0..1200 {
