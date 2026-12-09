@@ -3185,7 +3185,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         for job in &mut jobs {
             for &(g, (source, bias), triangles, swap) in &job.decodes {
                 let (at, first) = index_plan.next().expect("index decode plan");
-                job.geometries[g].Anonymous.Triangles.IndexBuffer = base + at;
+                // SAFETY: these geometries are triangles by construction.
+                unsafe { job.geometries[g].Anonymous.Triangles.IndexBuffer = base + at };
                 if !first {
                     saved.0 += 1;
                     saved.1 += decoded_indices(triangles);
@@ -3208,7 +3209,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         for job in &mut jobs {
             for &(g, (source, bias), vertices, stride) in &job.positions {
                 let (at, first) = position_plan.next().expect("position decode plan");
-                job.geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = base + at;
+                // SAFETY: these geometries are triangles by construction.
+                unsafe { job.geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = base + at };
                 if !first {
                     saved.0 += 1;
                     saved.1 += (u64::from(vertices) * 12).next_multiple_of(256);
@@ -4957,6 +4959,14 @@ static FAILURES_SEEN: AtomicU64 = AtomicU64::new(0);
 /// of the sites with a candidate body.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report(frames: f64) {
+    tracing::info!(
+        frames,
+        avoided_decode_dispatches = REUSED_DECODES.swap(0, Ordering::Relaxed),
+        avoided_decode_bytes = REUSED_DECODE_BYTES.swap(0, Ordering::Relaxed),
+        avoided_live_uploads = REUSED_LIVE_UPLOADS.swap(0, Ordering::Relaxed),
+        avoided_live_upload_bytes = REUSED_LIVE_BYTES.swap(0, Ordering::Relaxed),
+        "custom W6: ray tracing batch reuse interval"
+    );
     let c: Vec<u64> = C.iter().map(|v| v.swap(0, Ordering::Relaxed)).collect();
     let pc: Vec<Vec<u64>> = P.iter().map(|p| p.iter().map(|v| v.swap(0, Ordering::Relaxed)).collect()).collect();
     let declared = std::mem::take(&mut *DECLARED.lock().unwrap_or_else(|e| e.into_inner()));
