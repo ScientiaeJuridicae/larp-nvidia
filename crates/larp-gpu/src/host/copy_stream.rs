@@ -65,10 +65,24 @@ fn emit(
     copy: impl FnMut(usize, u64),
 ) {
     if batch && run.len() > 2 {
-        run.sort_unstable_by_key(|&i| {
+        let key = |i: usize| {
             let c = info(i);
             (c.0, c.1, c.2)
+        };
+        // Some indexed runs are already ordered. On those runs avoid
+        // sorting, but preserve the original sort whenever order is unknown.
+        let mut previous = key(run[0]);
+        let ordered = run[1..].iter().all(|&i| {
+            let next = key(i);
+            // Require strict ordering: equal keys can include zero-length
+            // copies, whose original unstable-sort order we preserve.
+            let increasing = previous < next;
+            previous = next;
+            increasing
         });
+        if !ordered {
+            run.sort_unstable_by_key(|&i| key(i));
+        }
     }
     send(run.iter().copied(), info, batch, copy);
 }
